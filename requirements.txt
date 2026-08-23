@@ -6,7 +6,7 @@ Pillow>=11.3
 python-dotenv>=1.0
 piper-tts>=1.7
 edge-tts>=7.2
-whisper-timestamped>=1.15
+whisper-timestamped>=1.15.9
 
 # --- Опционально: загрузка видео на Google Drive ---
 # google-api-python-client>=2.100
