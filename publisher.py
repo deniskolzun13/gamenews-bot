@@ -9,7 +9,7 @@ MAX_MESSAGE_LENGTH = 4096
 
 
 def _message_chunks(text: str) -> list[str]:
-    """Делит длинный HTML-пост по границе строки для Bot API."""
+    """Делит длинный пост по границе строки для Bot API."""
     chunks: list[str] = []
     remaining = text
     while len(remaining) > MAX_MESSAGE_LENGTH:
@@ -34,19 +34,19 @@ class TelegramPublisher:
     async def publish(self, text: str, photos: list[bytes] | None = None,
                       video_bytes: bytes | None = None) -> list[int]:
         """Публикует пост и возвращает список message_id отправленных сообщений."""
-        html = {"parse_mode": "HTML"}
+        md = {"parse_mode": "Markdown"}
         ids: list[int] = []
         caption = text if len(text) <= self._max_caption else None
 
         async def send_text() -> None:
             for chunk in _message_chunks(text):
-                msg = await self._bot.send_message(chat_id=self._chat_id, text=chunk, **html)
+                msg = await self._bot.send_message(chat_id=self._chat_id, text=chunk, **md)
                 ids.append(msg.message_id)
 
         if video_bytes is not None:
             video = BufferedInputFile(video_bytes, filename="video.mp4")
             msg = await self._bot.send_video(
-                chat_id=self._chat_id, video=video, caption=caption, **html
+                chat_id=self._chat_id, video=video, caption=caption, **md
             )
             ids.append(msg.message_id)
             if caption is None:
@@ -58,7 +58,7 @@ class TelegramPublisher:
             if len(photos) == 1:
                 photo = BufferedInputFile(photos[0], filename="news.jpg")
                 msg = await self._bot.send_photo(
-                    chat_id=self._chat_id, photo=photo, caption=caption, **html
+                    chat_id=self._chat_id, photo=photo, caption=caption, **md
                 )
                 ids.append(msg.message_id)
             else:
@@ -69,7 +69,7 @@ class TelegramPublisher:
                         InputMediaPhoto(
                             media=BufferedInputFile(p, filename=f"news{i}.jpg"),
                             caption=caption if first else None,
-                            parse_mode="HTML" if first else None,
+                            parse_mode="Markdown" if first else None,
                         )
                     )
                 msgs = await self._bot.send_media_group(

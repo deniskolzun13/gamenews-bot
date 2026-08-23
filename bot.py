@@ -10,7 +10,7 @@ import asyncio
 import logging
 import os
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 # На части сетей IPv6 к api.telegram.org не работает и вешает запросы —
 # форсируем IPv4 для aiohttp (aiogram/Telegram API).
@@ -226,7 +226,9 @@ async def _check_and_publish_missed_slots(pipeline: NewsPipeline, notifier) -> N
                 if row.get("created_at"):
                     try:
                         created = datetime.fromisoformat(row["created_at"])
-                        if datetime.now() - created > timedelta(hours=pipeline._cfg.news_freshness_hours):
+                        if created.tzinfo is None:
+                            created = created.replace(tzinfo=timezone.utc)
+                        if datetime.now(timezone.utc) - created > timedelta(hours=pipeline._cfg.news_freshness_hours):
                             fresh = False
                     except ValueError:
                         pass

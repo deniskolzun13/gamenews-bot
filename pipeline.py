@@ -10,7 +10,6 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from html import escape
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -69,17 +68,42 @@ def _add_channel_link(text: str, channel_id: str) -> str:
 
 
 def _format_post(text: str) -> str:
-    """Оформление поста для Telegram: жирный заголовок, экранирование HTML.
+    """Оформление поста для Telegram Markdown: жирный заголовок, экранирование.
 
-    Первая непустая строка — заголовок, выделяется <b>. Всё остальное
-    экранируется, чтобы LLM-текст не сломал разметку.
+    Первая непустая строка — заголовок, выделяется *жирным*. Остальной текст
+    экранируется от спецсимволов Markdown, чтобы LLM-текст не сломал разметку.
     """
-    lines = [escape(line) for line in text.rstrip().splitlines()]
+    lines = [_md_escape(line) for line in text.rstrip().splitlines()]
     for i, line in enumerate(lines):
         if line.strip():
-            lines[i] = f"<b>{line.strip()}</b>"
+            lines[i] = f"*{line.strip()}*"
             break
     return "\n".join(lines)
+
+
+def _md_escape(text: str) -> str:
+    """Экранирует спецсимволы Telegram Markdown.
+
+    Парные подчёркивания (_..._) не экранируются — так работает курсив
+    модели; одиночные _ и прочие спецсимволы экранируются, чтобы не сломать
+    разметку.
+    """
+    placeholders: dict[str, str] = {}
+
+    def protect(m: "re.Match") -> str:
+        token = f"\x00P{len(placeholders)}\x00"
+        placeholders[token] = m.group(0)
+        return token
+
+    protected = re.sub(
+        r"(?<![a-zA-Zа-яА-ЯёЁ0-9])_([^_\s][^_\n]*[^_\s])_(?![a-zA-Zа-яА-ЯёЁ0-9])",
+        protect,
+        text,
+    )
+    protected = re.sub(r"([\\*`\[\]_])", r"\\\1", protected)
+    for token, orig in placeholders.items():
+        protected = protected.replace(token, orig)
+    return protected
 
 
 def _news_priority(item: NewsItem) -> int:
@@ -306,7 +330,10 @@ class NewsPipeline:
             log.info("Игра %r недавно уже упоминалась — пропускаем: %s", game, item.url)
             return None
 
-        text = await self._ollama.rewrite(model, item.title, article_text)
+        text = await self._ollama.rewrite(
+            model, item.title, article_text,
+            style=getattr(self._cfg, "post_style", "geek"),
+        )
         try:
             text = await self._ollama.proofread(model, text)
         except OllamaError:

@@ -47,6 +47,21 @@ class Notifier:
         except Exception:
             log.exception("Не удалось отправить уведомление (%s)", category)
 
+    async def send_video_file(self, mp4_path: str, caption: str = "") -> None:
+        """Отправляет готовый MP4 владельцу в личку."""
+        self._owner_id = load_owner(self._db_path)
+        if self._owner_id is None:
+            return
+        try:
+            with open(mp4_path, "rb") as f:
+                video = BufferedInputFile(f.read(), filename="video.mp4")
+            html = {"parse_mode": "HTML"}
+            await self._bot.send_video(
+                chat_id=self._owner_id, video=video, caption=caption, **html
+            )
+        except Exception:
+            log.exception("Не удалось отправить видео %s владельцу", mp4_path)
+
     async def send_for_approval(self, row: dict) -> None:
         """Отправляет готовый пост владельцу с кнопками утверждения."""
         self._owner_id = load_owner(self._db_path)
@@ -63,23 +78,23 @@ class Notifier:
             ]
         ])
         text = row["text"]
-        html = {"parse_mode": "HTML"}
+        md = {"parse_mode": "Markdown"}
         caption = text if len(text) <= MAX_CAPTION else None
 
         if row["video"] is not None:
             video = BufferedInputFile(row["video"], filename="video.mp4")
             await self._bot.send_video(
                 chat_id=self._owner_id, video=video, caption=caption,
-                reply_markup=buttons, **html,
+                reply_markup=buttons, **md,
             )
             if caption is None:
-                await self._bot.send_message(chat_id=self._owner_id, text=text, **html)
+                await self._bot.send_message(chat_id=self._owner_id, text=text, **md)
             return
 
         photos = row["photos"]
         if not photos:
             await self._bot.send_message(
-                chat_id=self._owner_id, text=text, reply_markup=buttons, **html
+                chat_id=self._owner_id, text=text, reply_markup=buttons, **md
             )
             return
 
@@ -87,10 +102,10 @@ class Notifier:
             photo = BufferedInputFile(photos[0], filename="news.jpg")
             await self._bot.send_photo(
                 chat_id=self._owner_id, photo=photo, caption=caption,
-                reply_markup=buttons, **html,
+                reply_markup=buttons, **md,
             )
             if caption is None:
-                await self._bot.send_message(chat_id=self._owner_id, text=text, **html)
+                await self._bot.send_message(chat_id=self._owner_id, text=text, **md)
             return
 
         media = []
@@ -100,7 +115,7 @@ class Notifier:
                 InputMediaPhoto(
                     media=BufferedInputFile(p, filename=f"news{i}.jpg"),
                     caption=caption if first else None,
-                    parse_mode="HTML" if first else None,
+                    parse_mode="Markdown" if first else None,
                 )
             )
         await self._bot.send_media_group(chat_id=self._owner_id, media=media)
@@ -110,7 +125,7 @@ class Notifier:
             reply_markup=buttons,
         )
         if caption is None:
-            await self._bot.send_message(chat_id=self._owner_id, text=text, **html)
+            await self._bot.send_message(chat_id=self._owner_id, text=text, **md)
 
     async def close(self) -> None:
         await self._bot.session.close()

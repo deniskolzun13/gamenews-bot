@@ -688,6 +688,16 @@ class Storage:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def news_available_for_video(self, limit: int = 15) -> list[dict]:
+        """Возвращает список последних новостей с их video_status для кнопочного интерфейса."""
+        rows = self._conn.execute(
+            """SELECT id, title, source, created_at, video_status, video_error, video_path
+               FROM news
+               ORDER BY id DESC LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     def backup(self) -> str | None:
         """Копия БД в data/backups/, храним 7 последних копий."""
         self._conn.execute("PRAGMA wal_checkpoint(FULL)")

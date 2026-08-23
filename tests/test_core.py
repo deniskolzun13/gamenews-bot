@@ -89,7 +89,7 @@ class PureFunctionTests(unittest.TestCase):
     def test_format_post_bold_first_line_and_escape(self):
         text = "A < B & C\n\nТекст новости"
         result = pipeline_module._format_post(text)
-        self.assertEqual(result, "<b>A &lt; B &amp; C</b>\n\nТекст новости")
+        self.assertEqual(result, "*A < B & C*\n\nТекст новости")
 
     def test_post_is_publishable(self):
         self.assertFalse(pipeline_module._post_is_publishable("Короткий текст"))
@@ -570,8 +570,8 @@ class OllamaJsonTests(unittest.IsolatedAsyncioTestCase):
                 body = json.loads(request.content)
                 self.used_format = body.get("format")
                 return httpx.Response(
-                    200, json={"response": '{"headline": "Заголовок", "script": "Сценарий текста"}'
-                })
+                    200, json={"message": {"content": '{"headline": "Заголовок", "script": "Сценарий текста"}'}}
+                )
 
         transport = _FakeTransport()
         client = OllamaClient("http://ollama.test", "model", "fallback", timeout=5)
@@ -590,7 +590,7 @@ class OllamaJsonTests(unittest.IsolatedAsyncioTestCase):
 
         class _FakeTransport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request):
-                return httpx.Response(200, json={"response": '{"headline": "H"}'})
+                return httpx.Response(200, json={"message": {"content": '{"headline": "H"}'}})
 
         client = OllamaClient("http://ollama.test", "model", "fallback", timeout=5)
         await client._client.aclose()
@@ -600,3 +600,132 @@ class OllamaJsonTests(unittest.IsolatedAsyncioTestCase):
                 await client.video_script("model", "Заголовок", "Описание", "s")
         finally:
             await client.close()
+
+
+class NewFeaturesTests(unittest.TestCase):
+    def test_new_parsers_registration(self):
+        from parsers import build_parsers, PARSERS
+        import httpx
+
+        self.assertIn("ign", PARSERS)
+        self.assertIn("pcgamer", PARSERS)
+
+        client = httpx.AsyncClient()
+        parsers = build_parsers(client, ["ign", "pcgamer"])
+        self.assertEqual(len(parsers), 2)
+        self.assertEqual(parsers[0].name, "ign")
+        self.assertEqual(parsers[1].name, "pcgamer")
+
+    def test_subtitle_highlight_mode(self):
+        from subtitles.whisper import WhisperTranscriber
+
+        transcriber = WhisperTranscriber()
+        words = [
+            {"text": "Новая", "start": 0.0, "end": 0.5},
+            {"text": "игра", "start": 0.5, "end": 1.0},
+        ]
+        lines = [(0.0, 1.0, words)]
+        body = transcriber._ass_body(
+            lines, "Заголовок", 5.0,
+            style_mode="highlight",
+            highlight_color="&H0000FFFF",
+        )
+        self.assertIn(r"{\c&H0000FFFF\b1", body)
+        self.assertIn(r"\fscx112\fscy112", body)
+        self.assertIn(r"{\c&H00FFFFFF&\b0}", body)
+
+    def test_post_styles_exist(self):
+        from llm_ollama import STYLE_PROMPTS
+
+        self.assertIn("geek", STYLE_PROMPTS)
+        self.assertIn("news", STYLE_PROMPTS)
+        self.assertIn("digest", STYLE_PROMPTS)
+        self.assertIn("short", STYLE_PROMPTS)
+
+    def test_ken_burns_zoompan_filter(self):
+        from config import Config
+        from video.templates import build_photos_filter
+
+        cfg = Config(
+            telegram_token="token",
+            channel_id="@channel",
+            video_zoompan_enabled=True,
+            video_zoom_speed=0.0012,
+        )
+        filt = build_photos_filter(cfg, 2, "subs.ass", 10.0)
+        self.assertIn("zoompan=z=", filt)
+        self.assertIn("subtitles=", filt)
+
+    def test_retention_prompt_rules(self):
+        from llm_ollama import VIDEO_SCRIPT_PROMPT
+
+        self.assertIn("HOOK", VIDEO_SCRIPT_PROMPT)
+        self.assertIn("ЗАПРЕЩЕНЫ", VIDEO_SCRIPT_PROMPT)
+        self.assertIn("headline", VIDEO_SCRIPT_PROMPT)
+
+    def test_news_available_for_video(self):
+        import tempfile
+        from storage import Storage
+
+        with tempfile.NamedTemporaryFile(suffix=".db") as tf:
+            st = Storage(tf.name)
+            try:
+                st.upsert_news(
+                    url="https://test.com/game1",
+                    source="stopgame",
+                    title="Тестовая игра",
+                    description="Текст новости",
+                )
+                avail = st.news_available_for_video(limit=5)
+                self.assertEqual(len(avail), 1)
+                self.assertEqual(avail[0]["title"], "Тестовая игра")
+                self.assertEqual(avail[0]["video_status"], "none")
+            finally:
+                st.close()
+
+    def test_normalize_for_tts(self):
+        from tts.normalizer import normalize_for_tts
+
+        raw = "Новое DLC для Marvel's Wolverine выйдет на PS5 в 2026 году по цене 5000 ₽."
+        norm_yandex = normalize_for_tts(raw, provider="yandex")
+        self.assertIn("ди-эл-с+и", norm_yandex)
+        self.assertIn("Вулвер+ин", norm_yandex)
+        self.assertIn("Плейст+ейшн пять", norm_yandex)
+        self.assertIn("рублей", norm_yandex)
+
+        norm_edge = normalize_for_tts(raw, provider="edge")
+        self.assertIn("ди-эл-си", norm_edge)
+        self.assertIn("Вулверин", norm_edge)
+        self.assertIn("Плейстейшн пять", norm_edge)
+        self.assertNotIn("+", norm_edge)
+
+    def test_format_tiktok_caption(self):
+        from video.generator import format_tiktok_caption
+
+        news = {
+            "title": "Новый трейлер GTA 6 и дата релиза на PS5",
+            "description": "Rockstar показали долгожданный геймплей.",
+        }
+        caption = format_tiktok_caption(news, headline="GTA 6 ВЫЙДЕТ НА PS5")
+        self.assertIn("GTA 6 ВЫЙДЕТ НА PS5", caption)
+        self.assertIn("#игры", caption)
+        self.assertIn("#gta6", caption)
+        self.assertIn("#ps5", caption)
+        self.assertIn("#shorts", caption)
+        self.assertIn("<code>", caption)
+
+    def test_video_themes_available(self):
+        from subtitles.whisper import VIDEO_THEMES
+
+        self.assertIn("cyberpunk", VIDEO_THEMES)
+        self.assertIn("breaking", VIDEO_THEMES)
+        self.assertIn("minimal", VIDEO_THEMES)
+        self.assertIn("retro", VIDEO_THEMES)
+        self.assertEqual(VIDEO_THEMES["cyberpunk"]["highlight_color"], "&H00FFFF00")
+
+    def test_poll_prompt_defined(self):
+        from llm_ollama import POLL_PROMPT, VOICE_POST_PROMPT
+
+        self.assertIn("question", POLL_PROMPT)
+        self.assertIn("options", POLL_PROMPT)
+        self.assertIn("Telegram", VOICE_POST_PROMPT)

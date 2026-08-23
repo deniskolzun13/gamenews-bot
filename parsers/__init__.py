@@ -1,5 +1,7 @@
 from parsers.dtf import DtfParser
+from parsers.ign import IgnParser
 from parsers.igromania import IgromaniaParser
+from parsers.pcgamer import PcGamerParser
 from parsers.stopgame import StopGameParser
 from parsers.threednews import ThreeDNewsParser
 from parsers.vgtimes import VgTimesParser
@@ -10,6 +12,8 @@ PARSERS = {
     "dtf": DtfParser,
     "3dnews": ThreeDNewsParser,
     "vgtimes": VgTimesParser,
+    "ign": IgnParser,
+    "pcgamer": PcGamerParser,
 }
 
 

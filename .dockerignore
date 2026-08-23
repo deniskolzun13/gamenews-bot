@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.git/
+.github/
+.pytest_cache/
+logs/*.log
+data/backups/
+data/*.db*
+output/videos/*
+!output/videos/.gitkeep

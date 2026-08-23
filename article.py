@@ -21,6 +21,8 @@ ARTICLE_SELECTORS = {
     "igromania": ".MaterialItemPage_materialSection__Z82Fd",
     "dtf": ".content__body",
     "3dnews": '[itemprop="articleBody"]',
+    "ign": "section.article-page, .article-content, [data-cy='article-body']",
+    "pcgamer": "#article-body, .text-copy",
 }
 
 

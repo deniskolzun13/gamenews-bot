@@ -37,11 +37,19 @@
 
 ---
 
+## Посты и Стили
+
+| Переменная | По умолчанию | Описание |
+|------------|--------------|----------|
+| `POST_STYLE` | geek | Стиль текстов постов: `geek` (с юмором/иронией), `news` (строгий нейтральный), `digest` (тезисный дайджест), `short` (молния до 3 предложений) |
+
+---
+
 ## Источники
 
 | Переменная | По умолчанию | Описание |
 |------------|--------------|----------|
-| `ENABLED_SOURCES` | stopgame,igromania,dtf,3dnews,vgtimes | Активные источники (через запятую) |
+| `ENABLED_SOURCES` | stopgame,igromania,dtf,3dnews,vgtimes,ign,pcgamer | Активные источники (через запятую) |
 | `MAX_ITEMS_PER_SOURCE` | 2 | Макс. новостей из одного источника за прогон |
 | `MAX_ITEM_AGE_HOURS` | 48 | Макс. возраст новости в RSS (ч) |
 | `HTTP_TIMEOUT` | 20.0 | Таймаут HTTP запросов (сек) |
@@ -87,6 +95,12 @@
 | `VIDEO_TRANSITION_DURATION` | 0.5 | Длительность перехода (сек) |
 | `VIDEO_BITRATE_K` | 4000 | Битрейт видео (кбит/с) |
 | `MAX_VIDEO_PHOTOS` | 5 | Макс. фото в одном видео |
+| `VIDEO_ZOOMPAN_ENABLED` | true | Эффект плавного наезда/отъезда фото (Ken Burns pan & zoom) |
+| `VIDEO_ZOOM_SPEED` | 0.0012 | Скорость наезда камеры |
+| `VIDEO_SFX_ENABLED` | true | Звуковые эффекты переходов (Whoosh/Pop) |
+| `VIDEO_SFX_VOLUME` | 0.25 | Громкость звуковых эффектов переходов (0.05-0.50) |
+| `VIDEO_SFX_DIR` | assets/sfx | Папка со звуковыми эффектами (.mp3, .wav, .ogg) |
+| `VIDEO_VOICE_MASTERING` | true | Профессиональный мастеринг диктора (эквалайзер + компрессор) |
 | `VIDEO_WORK_CONCURRENCY` | 1 | Параллельных рендеров |
 | `VIDEO_TIMEOUT_SCRIPT` | 120 | Таймаут генерации сценария (сек) |
 | `VIDEO_TIMEOUT_TTS` | 180 | Таймаут озвучки (сек) |
@@ -107,13 +121,25 @@
 
 ---
 
-## Whisper (субтитры)
+## Whisper и Субтитры
 
 | Переменная | По умолчанию | Описание |
 |------------|--------------|----------|
 | `WHISPER_MODEL` | small | Модель: tiny/base/small/medium/large |
 | `WHISPER_DEVICE` | cpu | Устройство: cpu/cuda |
 | `WHISPER_TIMEOUT_SECONDS` | 300 | Таймаут транскрипции (сек) |
+| `SUBTITLE_STYLE_MODE` | highlight | Режим: `highlight` (пословная караоке-подсветка в стиле Shorts/Reels) или `classic` |
+| `SUBTITLE_HIGHLIGHT_COLOR` | &H0000FFFF | ASS-цвет активного слова (&HAABBGGRR, по умолчанию яркий жёлтый) |
+
+---
+
+## Фоновая музыка (BGM)
+
+| Переменная | По умолчанию | Описание |
+|------------|--------------|----------|
+| `VIDEO_MUSIC_ENABLED` | true | Автоматически подмешивать фоновый трек из `assets/music/` |
+| `VIDEO_MUSIC_VOLUME` | 0.15 | Громкость фоновой музыки под речью диктора (0.05–0.30) |
+| `VIDEO_MUSIC_DIR` | assets/music | Папка с аудиофайлами (.mp3, .wav, .ogg, .m4a, .flac) |
 
 ---
 

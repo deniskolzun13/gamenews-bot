@@ -15,11 +15,17 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import httpx
 import psutil
+
+log = logging.getLogger("video")
 
 from config import Config
 from google_drive.uploader import DriveUploader
 from llm_ollama import OllamaClient, OllamaError
+from media.models import GameEntity, SourcePlan
+from media.planner import GameEntityDetector, MediaSourcePlanner, rank_candidates
+from media.providers import build_providers
 from subtitles.whisper import WhisperTranscriber
 from tts.generator import TTSEngine, get_wav_duration
 from video.generator import VideoGenerator, VideoError
@@ -67,7 +73,7 @@ class VideoPipeline:
 
         # Адаптивные таймауты (секунды)
         self._timeouts = {
-            "script": getattr(cfg, "video_timeout_script", 120),
+            "script": getattr(cfg, "video_timeout_script", 240),
             "tts": getattr(cfg, "video_timeout_tts", 180),
             "whisper": getattr(cfg, "video_timeout_whisper", 300),
             "ffmpeg": getattr(cfg, "video_timeout_ffmpeg", 600),
@@ -126,17 +132,25 @@ class VideoPipeline:
             raise VideoPipelineError(f"Таймаут этапа {stage} ({timeout}с)") from None
 
     async def _generate_script(self, news: dict, model: str) -> dict:
-        """Сценарий и заголовок через LLM (JSON)."""
-        try:
-            return await self._ollama.video_script(
-                model,
-                news.get("title") or "",
-                news.get("description") or "",
-                news.get("source") or "",
-                news.get("category") or "",
-            )
-        except OllamaError as exc:
-            raise VideoPipelineError(f"Генерация сценария не удалась: {exc}") from exc
+        """Сценарий и заголовок через LLM (JSON) с повторными попытками."""
+        last_err: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                return await self._ollama.video_script(
+                    model,
+                    news.get("title") or "",
+                    news.get("description") or "",
+                    news.get("source") or "",
+                    news.get("category") or "",
+                )
+            except OllamaError as exc:
+                last_err = exc
+                log.warning("[VIDEO] Сценарий #%s: попытка %d/3 не удалась (%s)",
+                            news.get("id"), attempt, exc)
+                await asyncio.sleep(3 * attempt)
+        raise VideoPipelineError(
+            f"Генерация сценария не удалась: {last_err}"
+        ) from last_err
 
     def _write_photos(self, news: dict, work_dir: Path) -> list[Path]:
         """Сохраняет фото новости (bytes) во временные файлы для FFmpeg."""
@@ -149,6 +163,178 @@ class VideoPipeline:
             p.write_bytes(data)
             paths.append(p)
         return paths
+
+    async def _detect_game(self, news: dict) -> GameEntity:
+        """Определяет игру по новости через локальную LLM."""
+        try:
+            detector = GameEntityDetector(self._ollama)
+            return await detector.detect(
+                news.get("title") or "", news.get("description") or ""
+            )
+        except Exception:
+            log.warning("[MEDIA] Ошибка детекта игры — пропускаю", exc_info=True)
+            return GameEntity()
+
+    async def _select_media(self, news: dict, work_dir: Path) -> tuple[list[Path], list[Path]]:
+        """Выбирает и скачивает медиа-ассеты (Steam/YouTube/Local/Fallback).
+
+        Возвращает (image_paths, video_paths) — локальные пути для видеоряда.
+        """
+        media_dir = work_dir / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+
+        game = await self._detect_game(news)
+        planner = MediaSourcePlanner(
+            self._cfg.video_source,
+            steam_enabled=self._cfg.steam_enabled,
+            youtube_enabled=self._cfg.youtube_enabled,
+        )
+        plan = planner.plan(news.get("id"), game=game)
+
+        providers = build_providers(self._cfg)
+        assets = []
+        try:
+            # Приоритет источника из плана
+            primary = providers.get(plan.preferred_source)
+            if primary:
+                assets += await primary.search(plan)
+            # Видео ищем также у остальных провайдеров (видеоряд приоритетнее)
+            for name in plan.fallback_sources:
+                p = providers.get(name)
+                if p and name != plan.preferred_source:
+                    assets += await p.search(plan)
+        except Exception:
+            log.warning("[MEDIA] Ошибка поиска медиа", exc_info=True)
+        finally:
+            for p in providers.values():
+                if hasattr(p, "close"):
+                    try:
+                        await p.close()
+                    except Exception:
+                        pass
+
+        ranked = rank_candidates(assets, plan)
+        # Видео Steam приоритетнее YouTube (официальные трейлеры).
+        # Для видеоряда нужны ТОЛЬКО видео-ассеты.
+        ranked_video = [a for a in ranked if a.source_type == "video"]
+        ranked_video.sort(key=lambda a: (
+            a.source != "steam",
+            -a.quality,
+        ))
+        log.info("[MEDIA] Источник=%s, видеокандидатов=%d",
+                 plan.preferred_source, len(ranked_video))
+
+        video_paths: list[Path] = []
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
+            for a in ranked_video:
+                if video_paths:
+                    break
+                if a.source == "youtube":
+                    vp = await self._download_youtube_video(a.source_url, media_dir)
+                else:
+                    vp = await self._download_stream_video(a.source_url, a.asset_id, media_dir)
+                if vp:
+                    video_paths.append(vp)
+        if video_paths:
+            log.info("[MEDIA] Скачано видео: %d", len(video_paths))
+        return [], video_paths
+
+    async def _download_youtube_video(self, url: str, media_dir: Path) -> Path | None:
+        """Скачивает YouTube-видео через yt-dlp (720p, лимит размера и времени)."""
+        import os
+        import sys
+        import tempfile
+
+        max_bytes = self._cfg.ytdlp_max_mb * 1024 * 1024
+        fd, out_path = tempfile.mkstemp(suffix=".mp4")
+        os.close(fd)
+        os.unlink(out_path)  # mkstemp создаёт пустой файл — yt-dlp примет его за скачанный
+        try:
+            cmd = [
+                sys.executable, "-m", "yt_dlp",
+                "--no-playlist",
+                "--extractor-args", "youtube:player_client=android",
+                "-f", (
+                    f"bestvideo[height<={self._cfg.ytdlp_height}][ext=mp4]"
+                    f"+bestaudio[ext=m4a]/18/best[height<={self._cfg.ytdlp_height}]/best"
+                ),
+                "--max-filesize", f"{self._cfg.ytdlp_max_mb}M",
+                "--merge-output-format", "mp4",
+                "-o", out_path,
+                url,
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=self._cfg.ytdlp_timeout)
+            except asyncio.TimeoutError:
+                proc.kill()
+                log.warning("yt-dlp не уложился в %d с для %s", self._cfg.ytdlp_timeout, url)
+                return None
+            if proc.returncode != 0:
+                log.warning("yt-dlp завершился с кодом %d для %s", proc.returncode, url)
+                return None
+            src = Path(out_path)
+            if not src.exists() or src.stat().st_size == 0:
+                return None
+            dest = media_dir / f"youtube_video.mp4"
+            import shutil
+
+            shutil.move(str(src), str(dest))
+            return dest
+        finally:
+            Path(out_path).unlink(missing_ok=True)
+
+    async def _download_stream_video(
+        self, url: str, asset_id: str, media_dir: Path
+    ) -> Path | None:
+        """Скачивает видео: m3u8/mpd через ffmpeg, прямой mp4 — через httpx."""
+        if url.startswith("/") or url.startswith("file://") or "://" not in url:
+            src = Path(url.replace("file://", ""))
+            if src.exists():
+                dest = media_dir / f"{asset_id}.mp4"
+                import shutil
+
+                shutil.copy2(src, dest)
+                return dest
+            return None
+        dest = media_dir / f"{asset_id}.mp4"
+        try:
+            if ".m3u8" in url or ".mpd" in url:
+                cmd = [
+                    "ffmpeg", "-y", "-i", url,
+                    "-c", "copy", "-bsf:a", "aac_adtstoasc",
+                    str(dest),
+                ]
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=180)
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    log.warning("[MEDIA] ffmpeg не уложился в 180 с для %s", url)
+                    return None
+                if proc.returncode != 0:
+                    log.warning("[MEDIA] ffmpeg код %d для %s", proc.returncode, url)
+                    return None
+            else:
+                async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+                    async with client.stream("GET", url) as resp:
+                        resp.raise_for_status()
+                        with open(dest, "wb") as f:
+                            async for chunk in resp.aiter_bytes():
+                                f.write(chunk)
+            if dest.exists() and dest.stat().st_size > 0:
+                return dest
+        except Exception:
+            log.warning("[MEDIA] Не удалось скачать видео: %s", url, exc_info=True)
+        return None
 
     async def process_news(self, news: dict, model: str,
                            photos: list[bytes] | None = None) -> dict:
@@ -198,20 +384,37 @@ class VideoPipeline:
             ass = await self._run_with_timeout(
                 asyncio.to_thread(
                     self._whisper.make_subtitles, wav, generated["headline"],
-                    duration, work_dir, "video"
+                    duration, work_dir, "video",
+                    style_mode=getattr(self._cfg, "subtitle_style_mode", "highlight"),
+                    highlight_color=getattr(self._cfg, "subtitle_highlight_color", "&H0000FFFF"),
+                    theme=getattr(self._cfg, "video_theme", "cyberpunk"),
                 ),
                 self._timeouts["whisper"],
                 "whisper",
             )
             result["steps"]["Whisper"] = "OK"
 
-            # 4. Видео (фото новости, при наличии)
+            # 4. Видео (видеоряд из Steam/YouTube/Local media или фото новости)
             mp4 = work_dir / f"video.mp4"
+            _, media_video_paths = await self._select_media(news, work_dir)
             photo_paths = []
-            if photos:
-                photo_paths = self._write_photos({"photos": photos}, work_dir)
+            if not media_video_paths:
+                photo_paths = self._write_photos(news, work_dir)
+
+            if media_video_paths:
+                result["steps"]["Медиа"] = f"OK ({len(media_video_paths)} видео)"
+            elif photo_paths:
+                result["steps"]["Медиа"] = f"OK ({len(photo_paths)} фото)"
+            else:
+                result["steps"]["Медиа"] = "фон"
+
             await self._run_with_timeout(
-                asyncio.to_thread(self._video.generate, wav, ass, mp4, photo_paths),
+                asyncio.to_thread(
+                    self._video.generate,
+                    wav, ass, mp4,
+                    photo_paths,
+                    media_video_paths or None,
+                ),
                 self._timeouts["ffmpeg"],
                 "ffmpeg",
             )
@@ -271,9 +474,10 @@ class VideoPipeline:
                     if news.get("status") == "telegram_published":
                         storage.set_news_status(news_id, "completed")
                     if self._notifier:
-                        await self._notifier.notify(
-                            "video",
-                            f"✅ Видео готово: «{news.get('title', '')[:60]}»",
+                        from video.generator import format_tiktok_caption
+                        await self._notifier.send_video_file(
+                            res["mp4"],
+                            format_tiktok_caption(news, headline=res.get("headline", ""), drive_url=res.get("drive_url", ""))
                         )
                 else:
                     self._metrics["total_runs"] += 1
@@ -284,7 +488,7 @@ class VideoPipeline:
             storage.close()
         return results
 
-    async def generate_one(self, news_id: int) -> dict:
+    async def generate_one(self, news_id: int, notify_owner: bool = False) -> dict:
         """Ручная генерация видео для конкретной новости (/generate, --generate-video)."""
         from storage import Storage
 
@@ -307,6 +511,12 @@ class VideoPipeline:
                 storage.mark_video_published(news_id, res.get("drive_url"))
                 if news.get("status") == "telegram_published":
                     storage.set_news_status(news_id, "completed")
+                if notify_owner and self._notifier:
+                    from video.generator import format_tiktok_caption
+                    await self._notifier.send_video_file(
+                        res["mp4"],
+                        format_tiktok_caption(news, headline=res.get("headline", ""), drive_url=res.get("drive_url", ""))
+                    )
             else:
                 self._metrics["total_runs"] += 1
                 self._metrics["failed_runs"] += 1

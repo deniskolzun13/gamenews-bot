@@ -32,30 +32,33 @@ MSK = ZoneInfo("Europe/Moscow")
 
 PANEL = InlineKeyboardMarkup(inline_keyboard=[
     [
-        InlineKeyboardButton(text="Опубликовать сейчас", callback_data="publish_now"),
-        InlineKeyboardButton(text="Свой пост", callback_data="post"),
+        InlineKeyboardButton(text="📥 Парсить новости", callback_data="collect"),
+        InlineKeyboardButton(text="🚀 Опубликовать сейчас", callback_data="publish_now"),
     ],
     [
-        InlineKeyboardButton(text="Очередь", callback_data="queue"),
-        InlineKeyboardButton(text="Последний пост", callback_data="last"),
+        InlineKeyboardButton(text="🎬 Генератор видео", callback_data="videos"),
+        InlineKeyboardButton(text="📋 Очередь постов", callback_data="queue"),
     ],
     [
-        InlineKeyboardButton(text="Удалить последний", callback_data="delete_last"),
-        InlineKeyboardButton(text="Статистика", callback_data="stats"),
+        InlineKeyboardButton(text="📰 Все новости", callback_data="news"),
+        InlineKeyboardButton(text="👁 Последний пост", callback_data="last"),
     ],
     [
-        InlineKeyboardButton(text="Видео", callback_data="videos"),
-        InlineKeyboardButton(text="Здоровье", callback_data="health"),
+        InlineKeyboardButton(text="✍️ Свой пост", callback_data="post"),
+        InlineKeyboardButton(text="📊 Статистика", callback_data="stats"),
     ],
     [
-        InlineKeyboardButton(text="Помощь", callback_data="help"),
+        InlineKeyboardButton(text="💚 Здоровье бота", callback_data="health"),
+        InlineKeyboardButton(text="❓ Помощь", callback_data="help"),
     ],
 ])
 
 HELP_TEXT = (
     "Управление ботом — кнопки: напишите любое сообщение, появится панель.\n\n"
     "Команды тоже работают:\n"
+    "/collect — собрать новости со всех источников в очередь\n"
     "/publish_now — обработать и опубликовать одну свежую новость\n"
+    "/news — список всех новостей с id и статусами\n"
     "/stats — статистика: опубликовано постов, очередь\n"
     "/next — когда следующий пост из очереди\n"
     "/videos — список сгенерированных видео\n"
@@ -63,6 +66,9 @@ HELP_TEXT = (
     "/retry <id> — повторить видео для новости #id (если была ошибка)\n"
     "/status — статусы новостей (Telegram + видео)\n"
     "/settings — текущие настройки (видео, TTS, Whisper, очередь)\n"
+    "/rewrite <id> — переписать пост с помощью LLM\n"
+    "/shorter <id> — сделать пост короче и лаконичнее\n"
+    "/funnier <id> — добавить больше геймерского юмора\n"
     "/health — здоровье бота: Ollama, БД, ошибки за сутки\n"
     "/help — список команд\n\n"
     "Посты перед публикацией приходят вам на утверждение с кнопками "
@@ -87,6 +93,8 @@ class CommandLoop:
         self._owner_id = load_owner(cfg.db_path)
         self._awaiting_post = False
         self._awaiting_review_text = None
+        self._pending_polls: dict[int, dict] = {}
+        self._pending_voice_post: str | None = None
 
     async def run(self) -> None:
         offset = 0
@@ -108,7 +116,13 @@ class CommandLoop:
 
     async def _handle(self, upd: Update) -> None:
         msg = upd.message
-        if not msg or msg.chat.type != "private" or not msg.text:
+        if not msg or msg.chat.type != "private":
+            return
+        if msg.voice:
+            if self._owner_id and msg.chat.id == self._owner_id:
+                await self._handle_voice(msg)
+            return
+        if not msg.text:
             return
         if self._owner_id is None:
             # Попытка верификации через код настройки
@@ -167,7 +181,12 @@ class CommandLoop:
             await self._send(msg.chat.id, "Управление ботом:", keyboard=PANEL)
             return
         cmd = parts[0].lower()
-        if cmd == "/publish_now":
+        if cmd == "/collect":
+            reply = await self._cmd_collect()
+            await self._send(msg.chat.id, reply)
+        elif cmd == "/news":
+            await self._send(msg.chat.id, await self._cmd_news())
+        elif cmd == "/publish_now":
             reply = await self._cmd_publish_now()
             await self._send(msg.chat.id, reply)
         elif cmd == "/stats":
@@ -177,7 +196,7 @@ class CommandLoop:
         elif cmd == "/health":
             await self._send(msg.chat.id, await self._cmd_health())
         elif cmd == "/videos":
-            await self._send(msg.chat.id, await self._cmd_videos())
+            await self._send_videos_menu(msg.chat.id)
         elif cmd == "/generate":
             await self._send(msg.chat.id, await self._cmd_generate(parts))
         elif cmd == "/retry":
@@ -186,6 +205,12 @@ class CommandLoop:
             await self._send(msg.chat.id, await self._cmd_status())
         elif cmd == "/settings":
             await self._send(msg.chat.id, await self._cmd_settings())
+        elif cmd == "/rewrite":
+            await self._send(msg.chat.id, await self._cmd_ai_edit(parts, "rewrite"))
+        elif cmd == "/shorter":
+            await self._send(msg.chat.id, await self._cmd_ai_edit(parts, "shorter"))
+        elif cmd == "/funnier":
+            await self._send(msg.chat.id, await self._cmd_ai_edit(parts, "funnier"))
         elif cmd == "/transfer_ownership":
             await self._send(msg.chat.id, await self._cmd_transfer_ownership(parts))
         elif cmd in ("/help", "/start"):
@@ -200,6 +225,17 @@ class CommandLoop:
         if cb.from_user.id != self._owner_id:
             await self._bot.answer_callback_query(cb.id, text="Нет доступа")
             return
+
+        # Удаляем сообщение с меню или постом после нажатия на кнопку для чистоты чата
+        if cb.message:
+            try:
+                await self._bot.delete_message(
+                    chat_id=cb.message.chat.id,
+                    message_id=cb.message.message_id,
+                )
+            except Exception:
+                pass
+
         data = cb.data or ""
         try:
             if data.startswith("pub:"):
@@ -212,6 +248,10 @@ class CommandLoop:
                 await self._bot.answer_callback_query(
                     cb.id, text="Пропущен" if ok else "Пост уже обработан"
                 )
+            elif data == "collect":
+                await self._bot.answer_callback_query(cb.id, text="Сбор новостей запущен…")
+                reply = await self._cmd_collect()
+                await self._send(cb.message.chat.id, reply)
             elif data == "publish_now":
                 await self._bot.answer_callback_query(cb.id)
                 await self._send(cb.message.chat.id, await self._cmd_publish_now())
@@ -231,6 +271,9 @@ class CommandLoop:
             elif data.startswith("qdrop:"):
                 ok = self._pipeline.skip_approved(int(data.split(":", 1)[1]))
                 await self._bot.answer_callback_query(cb.id, text="Удалён" if ok else "Пост недоступен")
+            elif data == "news":
+                await self._bot.answer_callback_query(cb.id)
+                await self._send(cb.message.chat.id, await self._cmd_news())
             elif data == "last":
                 await self._bot.answer_callback_query(cb.id)
                 await self._send(cb.message.chat.id, self._cmd_last())
@@ -245,7 +288,43 @@ class CommandLoop:
                 await self._send(cb.message.chat.id, await self._cmd_health())
             elif data == "videos":
                 await self._bot.answer_callback_query(cb.id)
-                await self._send(cb.message.chat.id, await self._cmd_videos())
+                await self._send_videos_menu(cb.message.chat.id)
+            elif data == "vtheme_menu":
+                await self._bot.answer_callback_query(cb.id)
+                await self._send_theme_menu(cb.message.chat.id)
+            elif data.startswith("vset_theme:"):
+                theme_name = data.split(":", 1)[1]
+                self._cfg.video_theme = theme_name
+                await self._bot.answer_callback_query(cb.id, text=f"🎨 Стиль видео: {theme_name.capitalize()}")
+                await self._send_videos_menu(cb.message.chat.id)
+            elif data.startswith("vpub:"):
+                nid = int(data.split(":", 1)[1])
+                await self._bot.answer_callback_query(cb.id, text="🚀 Публикация в канал...")
+                await self._handle_video_publish_to_channel(cb.message.chat.id, nid)
+            elif data.startswith("vpoll:"):
+                nid = int(data.split(":", 1)[1])
+                await self._bot.answer_callback_query(cb.id, text="📊 Создание опроса...")
+                await self._handle_poll_generation(cb.message.chat.id, nid)
+            elif data.startswith("vpubpoll:"):
+                nid = int(data.split(":", 1)[1])
+                await self._bot.answer_callback_query(cb.id, text="🚀 Отправка опроса в канал...")
+                await self._handle_poll_publish(cb.message.chat.id, nid)
+            elif data == "pub_voice_post":
+                await self._bot.answer_callback_query(cb.id, text="🚀 Публикация поста...")
+                await self._handle_publish_voice_post(cb.message.chat.id)
+            elif data.startswith("vgen:"):
+                nid = int(data.split(":", 1)[1])
+                await self._bot.answer_callback_query(cb.id, text=f"⏳ Запуск генерации видео #{nid}...")
+                await self._handle_generate_video(cb.message.chat.id, nid)
+            elif data.startswith("vplay:"):
+                nid = int(data.split(":", 1)[1])
+                await self._bot.answer_callback_query(cb.id, text=f"Отправка видео #{nid}...")
+                await self._handle_play_video(cb.message.chat.id, nid)
+            elif data == "vgen_all":
+                await self._bot.answer_callback_query(cb.id, text="Запуск генерации очереди...")
+                await self._handle_generate_all(cb.message.chat.id)
+            elif data.startswith("vnoop:"):
+                await self._bot.answer_callback_query(cb.id, text="Видео сейчас рендерится...")
             elif data == "help":
                 await self._bot.answer_callback_query(cb.id)
                 await self._send(cb.message.chat.id, HELP_TEXT)
@@ -270,6 +349,41 @@ class CommandLoop:
             await self._bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboard)
         except Exception:
             log.exception("Не удалось ответить в чат %s", chat_id)
+
+    async def _cmd_collect(self) -> str:
+        """Парсит новости со всех источников и ставит их в очередь."""
+        try:
+            results = await self._pipeline.process_all()
+        except Exception as exc:
+            log.exception("collect по команде")
+            return f"Ошибка сбора: {exc}"
+        lines = ["Сбор новостей завершён:"]
+        total_found = total_queued = total_errors = 0
+        for name, (found, queued, errors) in results.items():
+            lines.append(f"  {name}: найдено {found}, в очередь {queued}, ошибок {errors}")
+            total_found += found
+            total_queued += queued
+            total_errors += errors
+        lines.append(f"Итого: найдено {total_found}, в очередь {total_queued}, ошибок {total_errors}")
+        return "\n".join(lines)
+
+    async def _cmd_news(self) -> str:
+        """Список всех новостей с их id и статусами."""
+        rows = self._storage.list_news(limit=100)
+        if not rows:
+            return "Новостей пока нет. Нажмите «Парсить новости» для сбора."
+        statuses = {
+            "new": "новая", "processing": "обработка", "telegram_ready": "ждёт публикации",
+            "telegram_published": "опубликована", "completed": "готова", "rejected": "отклонена",
+            "failed": "ошибка",
+        }
+        lines = [f"Новости ({len(rows)}):"]
+        for r in rows:
+            status = statuses.get(r["status"], r["status"])
+            created = _fmt(r["created_at"]) if r["created_at"] else "—"
+            title = (r["title"] or "")[:55]
+            lines.append(f"#{r['id']} [{status}] {created} МСК — {title}")
+        return "\n".join(lines)
 
     async def _cmd_publish_now(self) -> str:
         try:
@@ -302,6 +416,360 @@ class CommandLoop:
         if not s["queued"]:
             return "Очередь пуста — следующий пост появится после ближайшего сбора новостей."
         return f"В очереди {s['queued']} пост(ов). Следующий — {_fmt(s['next_publish_at'])} МСК."
+
+    async def _cmd_ai_edit(self, parts: list[str], mode: str) -> str:
+        if len(parts) < 2 or not parts[1].isdigit():
+            return f"Использование: /{mode} <id поста в очереди>"
+        qid = int(parts[1])
+        row = self._storage._conn.execute(
+            "SELECT id, title, text, url FROM post_queue WHERE id = ?", (qid,)
+        ).fetchone()
+        if not row:
+            return f"Пост #{qid} в очереди не найден."
+        try:
+            model = await self._pipeline._ollama.check()
+            if mode == "shorter":
+                new_text = await self._pipeline._ollama.make_shorter(model, row["text"])
+            elif mode == "funnier":
+                new_text = await self._pipeline._ollama.make_funnier(model, row["text"])
+            else:
+                new_text = await self._pipeline._ollama.rewrite(
+                    model, row["title"], row["text"],
+                    style=getattr(self._cfg, "post_style", "geek"),
+                )
+            self._storage._conn.execute(
+                "UPDATE post_queue SET text = ? WHERE id = ?", (new_text, qid)
+            )
+            self._storage._conn.commit()
+            return f"✅ Пост #{qid} обновлён ({mode}):\n\n{new_text}"
+        except Exception as exc:
+            log.exception("Ошибка AI-редактирования")
+            return f"❌ Ошибка: {exc}"
+
+    async def _send_videos_menu(self, chat_id: int) -> None:
+        """Интерактивное меню видео с кнопками генерации и скачивания."""
+        rows = self._storage.news_available_for_video(limit=8)
+        curr_theme = getattr(self._cfg, "video_theme", "cyberpunk")
+        theme_names = {"cyberpunk": "🔴 Cyberpunk", "breaking": "⚡️ Breaking", "minimal": "⚫️ Minimal", "retro": "🎮 Retro"}
+        theme_label = theme_names.get(curr_theme, curr_theme.capitalize())
+
+        if not rows:
+            await self._send(
+                chat_id,
+                "📭 Новостей пока нет. Нажмите «Парсить новости» в главном меню, чтобы собрать свежие новости для генерации видео.",
+                keyboard=PANEL,
+            )
+            return
+
+        lines = [
+            f"🎬 <b>Генератор AI-видео (Shorts / Reels / TikTok)</b> | Стиль: <b>{theme_label}</b>\n",
+            "Нажмите на кнопку новости, чтобы сгенерировать или посмотреть видео в 1 клик:\n",
+        ]
+        buttons_matrix = []
+
+        for r in rows:
+            nid = r["id"]
+            title = (r["title"] or "Без названия")[:38]
+            v_stat = r["video_status"]
+
+            if v_stat in ("video_ready", "video_published"):
+                status_icon = "✅"
+                btn_text = f"▶️ #{nid} {title}"
+                cb_data = f"vplay:{nid}"
+            elif v_stat == "video_processing":
+                status_icon = "⏳"
+                btn_text = f"⏳ #{nid} (рендерится...)"
+                cb_data = f"vnoop:{nid}"
+            elif v_stat == "failed":
+                status_icon = "❌"
+                btn_text = f"🔁 #{nid} {title}"
+                cb_data = f"vgen:{nid}"
+            else:
+                status_icon = "⚪️"
+                btn_text = f"🎬 #{nid} {title}"
+                cb_data = f"vgen:{nid}"
+
+            lines.append(f"{status_icon} <b>#{nid}</b> {title}")
+            buttons_matrix.append([InlineKeyboardButton(text=btn_text, callback_data=cb_data)])
+
+        buttons_matrix.append([
+            InlineKeyboardButton(text=f"🎨 Стиль: {theme_label}", callback_data="vtheme_menu"),
+            InlineKeyboardButton(text="⚡️ Сгенерировать все", callback_data="vgen_all"),
+        ])
+        buttons_matrix.append([
+            InlineKeyboardButton(text="🔄 Обновить список", callback_data="videos"),
+            InlineKeyboardButton(text="« Главное меню", callback_data="help"),
+        ])
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=buttons_matrix)
+        await self._send(chat_id, "\n".join(lines), keyboard=keyboard)
+
+    async def _handle_generate_video(self, chat_id: int, news_id: int) -> None:
+        if self._video_pipeline is None:
+            await self._send(chat_id, "❌ Видео отключено (VIDEO_ENABLED=false).")
+            return
+        news = self._storage.get_news(news_id)
+        title = news.get("title") if news else f"#{news_id}"
+        await self._send(
+            chat_id,
+            f"🎬 <b>Запущена генерация видео для #{news_id}:</b>\n«{title}»\n\n"
+            "⏳ <i>Этапы: 1) Сценарий хука ➔ 2) Озвучка TTS ➔ 3) Караоке субтитры ➔ 4) Рендер с музыкой...</i>"
+        )
+        try:
+            res = await self._video_pipeline.generate_one(news_id)
+            if res.get("ready"):
+                from video.generator import format_tiktok_caption
+                mp4 = res.get("mp4")
+                caption = format_tiktok_caption(news or {}, headline=res.get("headline", ""), drive_url=res.get("drive_url", ""))
+                actions_kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="📢 В канал", callback_data=f"vpub:{news_id}"),
+                        InlineKeyboardButton(text="📊 Опрос", callback_data=f"vpoll:{news_id}"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="« Меню видео", callback_data="videos"),
+                    ],
+                ])
+                if mp4 and os.path.exists(mp4):
+                    try:
+                        from aiogram.types import BufferedInputFile
+                        with open(mp4, "rb") as f:
+                            file_bytes = f.read()
+                        video_file = BufferedInputFile(file_bytes, filename=f"video_{news_id}.mp4")
+                        await self._bot.send_video(
+                            chat_id=chat_id,
+                            video=video_file,
+                            caption=caption,
+                            parse_mode="HTML",
+                            reply_markup=actions_kb,
+                        )
+                    except Exception:
+                        log.exception("Не удалось отправить MP4 в чат")
+                        await self._send(chat_id, f"{caption}\n📁 Файл: <code>{mp4}</code>", keyboard=actions_kb)
+                else:
+                    await self._send(chat_id, f"{caption}\n📁 Файл: <code>{mp4}</code>", keyboard=actions_kb)
+            else:
+                err = res.get("error", "Неизвестная ошибка")
+                retry_kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [InlineKeyboardButton(text=f"🔁 Повторить #{news_id}", callback_data=f"vgen:{news_id}")],
+                    [InlineKeyboardButton(text="« Меню видео", callback_data="videos")],
+                ])
+                await self._send(chat_id, f"❌ <b>Ошибка генерации для #{news_id}:</b>\n{err}", keyboard=retry_kb)
+        except Exception as exc:
+            log.exception("Ошибка при генерации видео")
+            await self._send(chat_id, f"❌ <b>Сбой генерации:</b> {exc}")
+
+    async def _handle_play_video(self, chat_id: int, news_id: int) -> None:
+        news = self._storage.get_news(news_id)
+        if not news:
+            await self._send(chat_id, f"Новость #{news_id} не найдена.")
+            return
+        mp4 = news.get("video_path")
+        if mp4 and os.path.exists(mp4):
+            try:
+                from aiogram.types import BufferedInputFile
+                from video.generator import format_tiktok_caption
+                with open(mp4, "rb") as f:
+                    file_bytes = f.read()
+                video_file = BufferedInputFile(file_bytes, filename=f"video_{news_id}.mp4")
+                caption = format_tiktok_caption(news, headline=news.get("video_headline", ""), drive_url=news.get("google_drive_url", ""))
+                actions_kb = InlineKeyboardMarkup(inline_keyboard=[
+                    [
+                        InlineKeyboardButton(text="📢 В канал", callback_data=f"vpub:{news_id}"),
+                        InlineKeyboardButton(text="📊 Опрос", callback_data=f"vpoll:{news_id}"),
+                    ],
+                    [
+                        InlineKeyboardButton(text="« Меню видео", callback_data="videos"),
+                    ],
+                ])
+                await self._bot.send_video(
+                    chat_id=chat_id,
+                    video=video_file,
+                    caption=caption,
+                    parse_mode="HTML",
+                    reply_markup=actions_kb,
+                )
+            except Exception as exc:
+                log.exception("Не удалось отправить существующий MP4")
+                await self._send(chat_id, f"📁 Файл видео: <code>{mp4}</code>")
+        else:
+            await self._send(chat_id, f"⚠️ Видео-файл для #{news_id} не найден на диске. Нажмите сгенерировать заново:",
+                             InlineKeyboardMarkup(inline_keyboard=[
+                                 [InlineKeyboardButton(text=f"🎬 Сгенерировать #{news_id}", callback_data=f"vgen:{news_id}")],
+                             ]))
+
+    async def _send_theme_menu(self, chat_id: int) -> None:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [
+                InlineKeyboardButton(text="🔴 Cyberpunk Neon", callback_data="vset_theme:cyberpunk"),
+                InlineKeyboardButton(text="⚡️ Breaking News", callback_data="vset_theme:breaking"),
+            ],
+            [
+                InlineKeyboardButton(text="⚫️ Minimal Dark", callback_data="vset_theme:minimal"),
+                InlineKeyboardButton(text="🎮 Retro Arcade", callback_data="vset_theme:retro"),
+            ],
+            [
+                InlineKeyboardButton(text="« Назад в видео", callback_data="videos"),
+            ],
+        ])
+        await self._send(
+            chat_id,
+            "🎨 <b>Выберите визуальную тему оформления видео:</b>\n\n"
+            "• 🔴 <b>Cyberpunk Neon</b> — Неоновые субтитры (Magenta + Cyan), динамичные переходы\n"
+            "• ⚡️ <b>Breaking News</b> — Красные/желтые субтитры «СРОЧНО», максимальный контраст\n"
+            "• ⚫️ <b>Minimal Dark</b> — Строгий киношный стиль, мягкие шрифты\n"
+            "• 🎮 <b>Retro Arcade</b> — Аркадный матричный стиль",
+            keyboard=kb,
+        )
+
+    async def _handle_video_publish_to_channel(self, chat_id: int, news_id: int) -> None:
+        news = self._storage.get_news(news_id)
+        mp4 = news.get("video_path") if news else None
+        if not mp4 or not os.path.exists(mp4):
+            await self._send(chat_id, f"❌ Видео для #{news_id} не найдено на диске.")
+            return
+        channel_id = self._cfg.telegram_channel_id
+        if not channel_id:
+            await self._send(chat_id, "❌ Не указан TELEGRAM_CHANNEL_ID в .env.")
+            return
+        from video.generator import format_tiktok_caption
+        caption = format_tiktok_caption(news, headline=news.get("video_headline", ""))
+        try:
+            from aiogram.types import BufferedInputFile
+            with open(mp4, "rb") as f:
+                video_bytes = f.read()
+            video_file = BufferedInputFile(video_bytes, filename=f"video_{news_id}.mp4")
+            await self._bot.send_video(
+                chat_id=channel_id,
+                video=video_file,
+                caption=caption,
+                parse_mode="HTML",
+            )
+            await self._send(chat_id, f"✅ Видео #{news_id} успешно опубликовано в канал {channel_id}!")
+        except Exception as exc:
+            log.exception("Не удалось опубликовать видео в канал")
+            await self._send(chat_id, f"❌ Ошибка публикации видео в канал: {exc}")
+
+    async def _handle_poll_generation(self, chat_id: int, news_id: int) -> None:
+        news = self._storage.get_news(news_id)
+        if not news:
+            await self._send(chat_id, f"Новость #{news_id} не найдена.")
+            return
+        await self._send(chat_id, f"⏳ <i>Нейросеть генерирует интерактивный опрос для #{news_id}...</i>")
+        try:
+            model = await self._pipeline._ollama.check()
+            poll_data = await self._pipeline._ollama.generate_poll(
+                model, news.get("title", ""), news.get("description", "")
+            )
+            self._pending_polls[news_id] = poll_data
+            q = poll_data.get("question", "")
+            opts = poll_data.get("options", [])
+            channel_id = self._cfg.telegram_channel_id
+            poll_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text=f"📢 Опубликовать в {channel_id}", callback_data=f"vpubpoll:{news_id}")],
+                [InlineKeyboardButton(text="« Меню видео", callback_data="videos")],
+            ])
+            opts_text = "\n".join(f"• {o}" for o in opts)
+            await self._send(
+                chat_id,
+                f"📊 <b>Предпросмотр опроса:</b>\n\n<b>{q}</b>\n\n{opts_text}",
+                keyboard=poll_kb,
+            )
+        except Exception as exc:
+            log.exception("Ошибка генерации опроса")
+            await self._send(chat_id, f"❌ Ошибка генерации опроса: {exc}")
+
+    async def _handle_poll_publish(self, chat_id: int, news_id: int) -> None:
+        poll_data = self._pending_polls.get(news_id)
+        if not poll_data:
+            await self._send(chat_id, f"❌ Данные опроса #{news_id} не найдены.")
+            return
+        channel_id = self._cfg.telegram_channel_id
+        if not channel_id:
+            await self._send(chat_id, "❌ Не указан TELEGRAM_CHANNEL_ID в .env.")
+            return
+        try:
+            await self._bot.send_poll(
+                chat_id=channel_id,
+                question=poll_data["question"],
+                options=poll_data["options"],
+                is_anonymous=True,
+            )
+            await self._send(chat_id, f"✅ Опрос успешно опубликован в канал {channel_id}!")
+        except Exception as exc:
+            log.exception("Ошибка отправки опроса")
+            await self._send(chat_id, f"❌ Не удалось отправить опрос: {exc}")
+
+    async def _handle_voice(self, msg) -> None:
+        await self._send(msg.chat.id, "🎙 <i>Слушаю и распознаю голосовое сообщение...</i>")
+        try:
+            file = await self._bot.get_file(msg.voice.file_id)
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tf:
+                voice_path = tf.name
+            await self._bot.download_file(file.file_path, voice_path)
+
+            wav_path = voice_path + ".wav"
+            subprocess.run(["ffmpeg", "-y", "-i", voice_path, "-ar", "16000", "-ac", "1", wav_path], capture_output=True)
+
+            from subtitles.whisper import WhisperSubtitles
+            whisper = WhisperSubtitles(model_size=self._cfg.whisper_model, device=self._cfg.whisper_device)
+            words = await asyncio.to_thread(whisper.get_words, Path(wav_path))
+            text = " ".join(w["text"] for w in words).strip()
+
+            try:
+                os.unlink(voice_path)
+                os.unlink(wav_path)
+            except OSError:
+                pass
+
+            if not text:
+                await self._send(msg.chat.id, "❌ Не удалось распознать речь в голосовом сообщении.")
+                return
+
+            model = await self._pipeline._ollama.check()
+            formatted_post = await self._pipeline._ollama.format_voice_post(model, text)
+            self._pending_voice_post = formatted_post
+            kb = InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="🚀 Опубликовать в канал", callback_data="pub_voice_post")],
+                [InlineKeyboardButton(text="« Отмена", callback_data="help")],
+            ])
+            await self._send(
+                msg.chat.id,
+                f"🎙 <b>Распознано и оформлено нейросетью:</b>\n\n{formatted_post}",
+                keyboard=kb,
+            )
+        except Exception as exc:
+            log.exception("Ошибка обработки голосового")
+            await self._send(msg.chat.id, f"❌ Ошибка обработки голосового: {exc}")
+
+    async def _handle_publish_voice_post(self, chat_id: int) -> None:
+        if not self._pending_voice_post:
+            await self._send(chat_id, "❌ Нет подготовленного голосового поста.")
+            return
+        ok = await self._pipeline.publish_text_post(self._pending_voice_post)
+        if ok:
+            self._pending_voice_post = None
+            await self._send(chat_id, "✅ Голосовой пост опубликован в канал!")
+        else:
+            await self._send(chat_id, "❌ Не удалось опубликовать пост в канал.")
+
+    async def _handle_generate_all(self, chat_id: int) -> None:
+        if self._video_pipeline is None:
+            await self._send(chat_id, "❌ Видео отключено (VIDEO_ENABLED=false).")
+            return
+        await self._send(chat_id, "⚡️ Запущена фоновая обработка ожидающих видео...")
+        try:
+            results = await self._video_pipeline.process_pending(limit=5)
+            if not results:
+                await self._send(chat_id, "📭 Нет новостей, ожидающих генерации видео.")
+                return
+            ready = sum(1 for r in results if r.get("ready"))
+            await self._send(chat_id, f"✅ Обработка завершена: создано {ready} из {len(results)} видео.")
+            await self._send_videos_menu(chat_id)
+        except Exception as exc:
+            log.exception("Ошибка массовой генерации видео")
+            await self._send(chat_id, f"❌ Ошибка генерации: {exc}")
 
     async def _cmd_videos(self) -> str:
         rows = self._storage.list_videos(limit=20)

@@ -79,19 +79,44 @@ def build_photos_filter(
 
     filters: list[str] = []
     labels: list[str] = []
+    zoom_enabled = getattr(cfg, "video_zoompan_enabled", True)
+    z_spd = getattr(cfg, "video_zoom_speed", 0.0012)
+    frames = max(1, int(per_photo * cfg.video_fps))
+
     for i in range(n):
-        if padding == "blur":
-            chain = (
-                f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h},boxblur=20:5,setsar=1[bg{i}];"
-                f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg{i}];"
-                f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[o{i}]"
-            )
+        if zoom_enabled:
+            if i % 2 == 0:
+                zp = f"zoompan=z='min(zoom+{z_spd:.4f},1.12)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={cfg.video_fps}"
+            else:
+                zp = f"zoompan=z='max(1.12-{z_spd:.4f}*on,1.0)':d={frames}:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={cfg.video_fps}"
+
+            if padding == "blur":
+                chain = (
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                    f"crop={w}:{h},boxblur=20:5,setsar=1[bg{i}];"
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg{i}];"
+                    f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1,"
+                    f"{zp}[o{i}]"
+                )
+            else:
+                chain = (
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                    f"crop={w}:{h},setsar=1,"
+                    f"{zp}[o{i}]"
+                )
         else:
-            chain = (
-                f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
-                f"crop={w}:{h},setsar=1[o{i}]"
-            )
+            if padding == "blur":
+                chain = (
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                    f"crop={w}:{h},boxblur=20:5,setsar=1[bg{i}];"
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1[fg{i}];"
+                    f"[bg{i}][fg{i}]overlay=(W-w)/2:(H-h)/2,setsar=1[o{i}]"
+                )
+            else:
+                chain = (
+                    f"[{i}:v]scale={w}:{h}:force_original_aspect_ratio=increase,"
+                    f"crop={w}:{h},setsar=1[o{i}]"
+                )
         filters.append(chain)
         labels.append(f"[o{i}]")
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-DEFAULT_SOURCES = ("stopgame", "igromania", "dtf", "3dnews", "vgtimes")
+DEFAULT_SOURCES = ("stopgame", "igromania", "dtf", "3dnews", "vgtimes", "ign", "pcgamer")
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -76,6 +76,7 @@ class Config:
     max_caption_length: int = 1024
     approve_posts: bool = False
     owner_setup_code: str | None = None
+    post_style: str = "geek"  # geek | news | digest | short
 
     # --- Расписание ---
     poll_interval_minutes: int = 30
@@ -136,15 +137,64 @@ class Config:
     render_timeout_seconds: int = 600
 
     # --- TTS ---
-    tts_engine: str = "piper"  # piper | espeak-ng | auto
+    tts_provider: str = "yandex"  # yandex | piper | espeak-ng | auto
+    tts_engine: str = "piper"  # piper | espeak-ng | auto (local fallback, legacy)
     tts_voice: str = "ru_RU-irina-medium"
     tts_speed: float = 1.0
     piper_bin: str = "piper"
 
-    # --- Whisper ---
+    # --- Yandex SpeechKit TTS ---
+    yandex_api_key: str = ""
+    yandex_folder_id: str = ""
+    yandex_tts_voice: str = "alena"
+    yandex_tts_speed: float = 1.0
+    yandex_tts_format: str = "oggopus"
+    yandex_tts_sample_rate: int = 48000
+    yandex_tts_emotion: str = ""
+
+    # --- Edge TTS (нейросетевые голоса) ---
+    edge_tts_voice: str = "ru-RU-DmitryNeural"
+
+    # --- Whisper и Субтитры ---
     whisper_model: str = "small"
     whisper_device: str = "cpu"  # auto | cpu | cuda
     whisper_timeout_seconds: int = 300
+    subtitle_style_mode: str = "highlight"  # highlight | classic
+    subtitle_highlight_color: str = "&H0000FFFF"  # Желтый акцент
+    video_theme: str = "cyberpunk"  # cyberpunk | breaking | minimal | retro
+
+    # --- Фоновая музыка (BGM) ---
+    video_music_enabled: bool = True
+    video_music_volume: float = 0.15
+    video_music_dir: str = "assets/music"
+
+    # --- Ken Burns (Pan & Zoom), SFX и Голосовой мастеринг ---
+    video_zoompan_enabled: bool = True
+    video_zoom_speed: float = 0.0012
+    video_sfx_enabled: bool = True
+    video_sfx_volume: float = 0.25
+    video_sfx_dir: str = "assets/sfx"
+    video_voice_mastering: bool = True
+
+    # --- Гибридная медиа-архитектура ---
+    ai_mode: str = "hybrid"  # hybrid
+    local_llm_provider: str = "ollama"
+    video_source: str = "auto"  # auto | youtube | steam | local
+    youtube_enabled: bool = True
+    steam_enabled: bool = True
+    youtube_api_key: str = ""
+    steam_api_key: str = ""
+    local_media_dir: str = "data/media"
+    fallback_media_dir: str = "data/media/fallback"
+    media_cache_enabled: bool = True
+    media_cache_dir: str = "data/cache/media"
+    image_pan_zoom_enabled: bool = True
+    intro_enabled: bool = True
+    outro_enabled: bool = True
+    transitions_enabled: bool = True
+    max_news_per_batch: int = 20
+    job_concurrency: int = 1
+    render_concurrency: int = 1
 
     # --- Google Drive ---
     upload_to_drive: bool = False
@@ -203,6 +253,7 @@ def load_config(dry_run: bool = False) -> Config:
         max_caption_length=_env_int("MAX_CAPTION_LENGTH", 1024),
         approve_posts=_env_bool("APPROVE_POSTS", False),
         owner_setup_code=os.getenv("OWNER_SETUP_CODE", "").strip() or None,
+        post_style=os.getenv("POST_STYLE", "geek").strip().lower(),
         poll_interval_minutes=_env_int("POLL_INTERVAL_MINUTES", 30),
         min_post_delay_minutes=_env_int("MIN_POST_DELAY_MINUTES", 0),
         max_post_delay_minutes=_env_int("MAX_POST_DELAY_MINUTES", 30),
@@ -253,9 +304,48 @@ def load_config(dry_run: bool = False) -> Config:
         tts_voice=os.getenv("TTS_VOICE", "ru_RU-irina-medium").strip(),
         tts_speed=_env_float("TTS_SPEED", 1.0),
         piper_bin=os.getenv("PIPER_BIN", "piper").strip(),
+        tts_provider=os.getenv("TTS_PROVIDER", "yandex").strip().lower(),
+        yandex_api_key=os.getenv("YANDEX_API_KEY", "").strip(),
+        yandex_folder_id=os.getenv("YANDEX_FOLDER_ID", "").strip(),
+        yandex_tts_voice=os.getenv("YANDEX_TTS_VOICE", "alena").strip(),
+        yandex_tts_speed=_env_float("YANDEX_TTS_SPEED", 1.0),
+        yandex_tts_format=os.getenv("YANDEX_TTS_FORMAT", "oggopus").strip().lower(),
+        yandex_tts_sample_rate=_env_int("YANDEX_TTS_SAMPLE_RATE", 48000),
+        yandex_tts_emotion=os.getenv("YANDEX_TTS_EMOTION", "").strip(),
+        edge_tts_voice=os.getenv("EDGE_TTS_VOICE", "ru-RU-DmitryNeural").strip(),
         whisper_model=os.getenv("WHISPER_MODEL", "small").strip(),
         whisper_device=os.getenv("WHISPER_DEVICE", "cpu").strip().lower(),
         whisper_timeout_seconds=_env_int("WHISPER_TIMEOUT_SECONDS", 300),
+        subtitle_style_mode=os.getenv("SUBTITLE_STYLE_MODE", "highlight").strip().lower(),
+        subtitle_highlight_color=os.getenv("SUBTITLE_HIGHLIGHT_COLOR", "&H0000FFFF").strip(),
+        video_theme=os.getenv("VIDEO_THEME", "cyberpunk").strip().lower(),
+        video_music_enabled=_env_bool("VIDEO_MUSIC_ENABLED", True),
+        video_music_volume=_env_float("VIDEO_MUSIC_VOLUME", 0.15),
+        video_music_dir=os.getenv("VIDEO_MUSIC_DIR", "assets/music").strip(),
+        video_zoompan_enabled=_env_bool("VIDEO_ZOOMPAN_ENABLED", True),
+        video_zoom_speed=_env_float("VIDEO_ZOOM_SPEED", 0.0012),
+        video_sfx_enabled=_env_bool("VIDEO_SFX_ENABLED", True),
+        video_sfx_volume=_env_float("VIDEO_SFX_VOLUME", 0.25),
+        video_sfx_dir=os.getenv("VIDEO_SFX_DIR", "assets/sfx").strip(),
+        video_voice_mastering=_env_bool("VIDEO_VOICE_MASTERING", True),
+        ai_mode=os.getenv("AI_MODE", "hybrid").strip().lower(),
+        local_llm_provider=os.getenv("LOCAL_LLM_PROVIDER", "ollama").strip().lower(),
+        video_source=os.getenv("VIDEO_SOURCE", "auto").strip().lower(),
+        youtube_enabled=_env_bool("YOUTUBE_ENABLED", True),
+        steam_enabled=_env_bool("STEAM_ENABLED", True),
+        youtube_api_key=os.getenv("YOUTUBE_API_KEY", "").strip(),
+        steam_api_key=os.getenv("STEAM_API_KEY", "").strip(),
+        local_media_dir=os.getenv("LOCAL_MEDIA_DIR", "data/media").strip(),
+        fallback_media_dir=os.getenv("FALLBACK_MEDIA_DIR", "data/media/fallback").strip(),
+        media_cache_enabled=_env_bool("MEDIA_CACHE_ENABLED", True),
+        media_cache_dir=os.getenv("MEDIA_CACHE_DIR", "data/cache/media").strip(),
+        image_pan_zoom_enabled=_env_bool("IMAGE_PAN_ZOOM_ENABLED", True),
+        intro_enabled=_env_bool("INTRO_ENABLED", True),
+        outro_enabled=_env_bool("OUTRO_ENABLED", True),
+        transitions_enabled=_env_bool("TRANSITIONS_ENABLED", True),
+        max_news_per_batch=_env_int("MAX_NEWS_PER_BATCH", 20),
+        job_concurrency=_env_int("JOB_CONCURRENCY", 1),
+        render_concurrency=_env_int("RENDER_CONCURRENCY", 1),
         upload_to_drive=_env_bool("UPLOAD_TO_DRIVE", False),
         drive_folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip(),
         drive_credentials_file=os.getenv("GOOGLE_CREDENTIALS_FILE", "credentials.json").strip(),
@@ -318,7 +408,10 @@ def _validate(cfg: Config) -> None:
 
 def _validate_credentials(cfg: Config) -> None:
     """Проверяет наличие и валидность credentials при старте (не в dry-run)."""
+    import logging
     from pathlib import Path
+
+    log = logging.getLogger("config")
 
     # Google Drive
     if cfg.upload_to_drive and not cfg.dry_run:
@@ -338,8 +431,21 @@ def _validate_credentials(cfg: Config) -> None:
                 f"Ошибка конфигурации: credentials.json невалиден: {exc}"
             )
 
-    # Piper TTS модель
-    if cfg.video_enabled and cfg.tts_engine in ("piper", "auto") and not cfg.dry_run:
+    # Yandex SpeechKit TTS (основной провайдер по спеке)
+    if cfg.video_enabled and cfg.tts_provider == "yandex" and not cfg.dry_run:
+        if not cfg.yandex_api_key:
+            raise SystemExit(
+                "Ошибка конфигурации: TTS_PROVIDER=yandex, но YANDEX_API_KEY не задан. "
+                "Получите API-ключ в console.yandex.cloud (SpeechKit)."
+            )
+        if not cfg.yandex_folder_id:
+            raise SystemExit(
+                "Ошибка конфигурации: TTS_PROVIDER=yandex, но YANDEX_FOLDER_ID не задан. "
+                "Укажите Folder ID из console.yandex.cloud."
+            )
+
+    # Piper TTS модель (только если используется локальный Piper)
+    if cfg.video_enabled and cfg.tts_provider in ("piper", "auto") and not cfg.dry_run:
         model_path = Path(cfg.piper_model_path)
         config_path = Path(cfg.piper_config_path)
         if not model_path.exists():
